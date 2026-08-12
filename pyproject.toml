@@ -1,0 +1,12 @@
+[project]
+name = "audition-automater"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "datetime>=6.0",
+    "google-adk>=2.6.3",
+    "mcp>=1.24,<2",
+    "mcp-clickhouse>=0.4.1",
+]
