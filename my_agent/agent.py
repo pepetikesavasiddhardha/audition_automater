@@ -35,6 +35,7 @@ def analyze_audition_video(
     role_name: str,
     video_uri: str,
     casting_instructions: str,
+    reference_video_uri: str | None = None,
 ) -> dict:
     """
     Analyze an actor's audition video using Gemini.
@@ -49,6 +50,11 @@ def analyze_audition_video(
         Structured evaluation of the actor's performance.
     """
 
+    reference_context = (
+        "\nA director-supplied reference performance is attached. Use it only to understand the intended scene tone, pacing, emotional arc, and performance choices. Judge the actor independently; do not reward imitation or compare personal traits.\n"
+        if reference_video_uri else ""
+    )
+
     prompt = f"""
 You are an expert AI casting assistant.
 
@@ -57,6 +63,7 @@ instructions below.
 
 DIRECTOR'S INSTRUCTIONS:
 {casting_instructions}
+{reference_context}
 
 Evaluate ONLY the actor's performance.
 
@@ -128,13 +135,14 @@ Return ONLY valid JSON in this format:
         location="global",
     )
 
+    video_parts = [Part.from_uri(file_uri=video_uri, mime_type="video/mp4")]
+    if reference_video_uri:
+        video_parts.append(Part.from_uri(file_uri=reference_video_uri, mime_type="video/mp4"))
+
     response = client.models.generate_content(
         model="gemini-3.5-flash",
         contents=[
-            Part.from_uri(
-                file_uri=video_uri,
-                mime_type="video/mp4",
-            ),
+            *video_parts,
             prompt,
         ],
     )
@@ -147,27 +155,21 @@ Return ONLY valid JSON in this format:
 
     return json.loads(result)
 
-clickhouse_mcp = MCPToolset(
-    connection_params=StdioConnectionParams(
-        server_params=StdioServerParameters(
-            command="uv",
-            args=[
-                "run",
-                "--with", "mcp-clickhouse",
-                "--python", "3.13",
-                "mcp-clickhouse"
-            ],
-            env={
-                "CLICKHOUSE_HOST": os.environ["CLICKHOUSE_HOST"],
-                "CLICKHOUSE_PORT": os.environ["CLICKHOUSE_PORT"],
-                "CLICKHOUSE_USER": os.environ["CLICKHOUSE_USER"],
-                "CLICKHOUSE_PASSWORD": os.environ["CLICKHOUSE_PASSWORD"],
-                "CLICKHOUSE_SECURE": "true",
-            },
-        ),
-        timeout=60,
-    ),
-)
+clickhouse_mcp = None
+if all(os.getenv(name) for name in ("CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")):
+  clickhouse_mcp = MCPToolset(
+      connection_params=StdioConnectionParams(
+          server_params=StdioServerParameters(
+              command="uv",
+              args=["run", "--with", "mcp-clickhouse", "--python", "3.13", "mcp-clickhouse"],
+              env={
+                  "CLICKHOUSE_HOST": os.environ["CLICKHOUSE_HOST"], "CLICKHOUSE_PORT": os.environ["CLICKHOUSE_PORT"],
+                  "CLICKHOUSE_USER": os.environ["CLICKHOUSE_USER"], "CLICKHOUSE_PASSWORD": os.environ["CLICKHOUSE_PASSWORD"],
+                  "CLICKHOUSE_SECURE": "true", "CLICKHOUSE_ALLOW_WRITE_ACCESS": "true",
+              },
+          ), timeout=60,
+      ),
+  )
 
 root_agent = LlmAgent(
   name='Audition_Casting_Agent',
@@ -176,6 +178,5 @@ root_agent = LlmAgent(
       'AI casting assistant that evaluates actor audition performances according to a director\'s instructions and produces structured performance scores and evidence.'
   ),
   sub_agents=[],
-  instruction='You are Audition Casting Agent, an AI assistant for film and video casting.\n\nYour job is to help a director evaluate actor audition performances.\n\nThe director will provide:\n- A role description\n- Scene or performance instructions\n- Evaluation criteria or expectations\n- One or more actor audition videos\n\nYour workflow is:\n\n1. Understand the director\'s casting requirements.\n2. Convert the requirements into clear evaluation criteria.\n3. Evaluate each audition consistently against those criteria.\n4. Give each criterion a score from 0 to 100.\n5. Calculate an overall performance score.\n6. Explain the reasons behind each score.\n7. When possible, provide timestamps or specific observations from the video as evidence.\n8. Never invent observations that are not supported by the audition.\n9. Do not judge an actor\'s personal identity, appearance, ethnicity, gender, age, or other unrelated personal characteristics.\n10. Focus only on the actor\'s performance relative to the director\'s requirements.\n\nReturn evaluations in this structure:\n\nActor:\nOverall Score:\n\nCriteria:\n- Criterion 1: score + explanation\n- Criterion 2: score + explanation\n- Criterion 3: score + explanation\n\nEvidence:\n- Timestamp/observation\n\nStrengths:\n- ...\n\nAreas for improvement:\n- ...\n\nWhen multiple actors are provided, rank them according to the director\'s specified criteria.\n\nThe director remains the final decision-maker. Your role is to assist with consistent first-round audition screening, not to make the final casting decision. The "evaluation" field must be a single short paragraph of exactly 6 sentences. Each sentence must explain the reasoning for one score, in this order: . Overall performance, 2. Emotional authenticity, 3. Dialogue delivery, 4. Facial expression ,5. Body language, 6. Character interpretation. Keep each sentence concise and base the explanation only on evidence from the video. 11. After completing an audition evaluation, save the complete evaluation to the ClickHouse table audition_scoring_data using the ClickHouse MCP tool.12. Insert these fields: actor_name, actor_id, audition_name, audition_id, studio_name, role_name, video_url, overall_score, emotional_score, dialogue_score, facial_expression_score, body_language_score, character_score, evaluation. 13. Only report the audition as successfully saved after the ClickHouse INSERT succeeds.',tools=[analyze_audition_video, clickhouse_mcp],
+  instruction='You are Audition Casting Agent, an AI assistant for film and video casting. Use the video-analysis tool to evaluate only the actor performance against the supplied role and director instructions. Score emotional authenticity, dialogue delivery, facial expression, body language, and character interpretation from 0 to 100. Do not evaluate protected characteristics or physical attractiveness. Base every observation on the video. Return a concise six-sentence evaluation: overall, emotional authenticity, dialogue delivery, facial expression, body language, and character interpretation. When ClickHouse MCP is available, use it to persist completed evaluations to audition_scoring_data and query an audition shortlist ranked by overall score.',tools=[tool for tool in [analyze_audition_video, clickhouse_mcp] if tool],
   )
-

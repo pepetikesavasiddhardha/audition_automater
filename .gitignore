@@ -150,6 +150,7 @@ activemq-data/
 # Environments
 .env
 .envrc
+**/.adk/session.db
 .venv
 env/
 venv/
