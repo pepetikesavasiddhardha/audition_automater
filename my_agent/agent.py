@@ -10,6 +10,9 @@ from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from mcp import StdioServerParameters
 import os
 
+
+MODEL_NAME = "gemini-3.5-flash"
+
 class GlobalGemini(Gemini):
   """Pins the Vertex AI client to the `global` location.
 
@@ -129,18 +132,13 @@ Return ONLY valid JSON in this format:
 }}
 """
 
-    # Use the same global Vertex AI endpoint
-    client = Client(
-        vertexai=True,
-        location="global",
-    )
-
     video_parts = [Part.from_uri(file_uri=video_uri, mime_type="video/mp4")]
     if reference_video_uri:
         video_parts.append(Part.from_uri(file_uri=reference_video_uri, mime_type="video/mp4"))
 
+    client = Client(vertexai=True, location="global")
     response = client.models.generate_content(
-        model="gemini-3.5-flash",
+        model=MODEL_NAME,
         contents=[
             *video_parts,
             prompt,
@@ -160,8 +158,8 @@ if all(os.getenv(name) for name in ("CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICK
   clickhouse_mcp = MCPToolset(
       connection_params=StdioConnectionParams(
           server_params=StdioServerParameters(
-              command="uv",
-              args=["run", "--with", "mcp-clickhouse", "--python", "3.13", "mcp-clickhouse"],
+            command="mcp-clickhouse",
+            args=[],
               env={
                   "CLICKHOUSE_HOST": os.environ["CLICKHOUSE_HOST"], "CLICKHOUSE_PORT": os.environ["CLICKHOUSE_PORT"],
                   "CLICKHOUSE_USER": os.environ["CLICKHOUSE_USER"], "CLICKHOUSE_PASSWORD": os.environ["CLICKHOUSE_PASSWORD"],
@@ -173,7 +171,7 @@ if all(os.getenv(name) for name in ("CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICK
 
 root_agent = LlmAgent(
   name='Audition_Casting_Agent',
-  model=GlobalGemini(model='gemini-3.5-flash'),
+  model=GlobalGemini(model=MODEL_NAME),
   description=(
       'AI casting assistant that evaluates actor audition performances according to a director\'s instructions and produces structured performance scores and evidence.'
   ),

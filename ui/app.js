@@ -6,6 +6,7 @@ const count = document.querySelector('#video-count');
 const results = document.querySelector('#rankings');
 const list = document.querySelector('#candidate-list');
 const detail = document.querySelector('#detail-panel');
+const shortlistCount = document.querySelector('#shortlist-count');
 const referenceVideo = document.querySelector('#reference-video');
 const referenceFileName = document.querySelector('#reference-file-name');
 const apiMessage = document.querySelector('#api-message');
@@ -42,16 +43,17 @@ function prepareCandidates(candidates) {
     ...candidate,
     initials: initials(candidate.name),
     tone: tones[index % tones.length],
-    summary: candidate.evaluation,
-    evidence: candidate.evaluation.split(/(?<=[.!?])\s+/).slice(0, 2).map((text, evidenceIndex) => [evidenceIndex ? '01:00' : '00:20', text])
+    summary: String(candidate.evaluation || 'No written evaluation was returned for this candidate.'),
+    evidence: String(candidate.evaluation || 'No written evaluation was returned for this candidate.').split(/(?<=[.!?])\s+/).slice(0, 2).map((text, evidenceIndex) => [evidenceIndex ? '01:00' : '00:20', text])
   }));
 }
 function renderDetail(candidate) {
   detail.innerHTML = `<div class="detail-top"><div class="detail-name"><div class="candidate-avatar" style="background:${candidate.tone}">${escapeHtml(candidate.initials)}</div><div><h3>${escapeHtml(candidate.name)}</h3><p>Audition ${escapeHtml(document.querySelector('#audition-id').value || '—')} · ${escapeHtml(document.querySelector('#role').value || '—')}</p></div></div><span class="match-badge">${escapeHtml(candidate.label)}</span></div><div class="score-grid">${candidate.metrics.map(([name, score]) => `<div class="metric"><b>${escapeHtml(score)}</b><span>${escapeHtml(name)}</span></div>`).join('')}</div><div class="evaluation-block"><h4>Evaluation</h4><p>${escapeHtml(candidate.summary)}</p></div><div class="evidence-block"><h4>Moments that matter</h4>${candidate.evidence.map(([time, text]) => `<div class="evidence"><span class="time">${escapeHtml(time)}</span><p>${escapeHtml(text)}</p></div>`).join('')}</div>`;
 }
 function renderCandidates(candidates) {
-  const preparedCandidates = prepareCandidates(candidates);
+  const preparedCandidates = prepareCandidates(Array.isArray(candidates) ? candidates.slice(0, 5) : []);
   list.innerHTML = '';
+  shortlistCount.textContent = preparedCandidates.length ? `Top ${preparedCandidates.length} by overall match` : 'Overall match';
   if (!preparedCandidates.length) {
     list.innerHTML = '<p class="fine-print">No saved evaluations were found for this audition.</p>';
     detail.innerHTML = '<div class="evaluation-block"><h4>No shortlist yet</h4><p>Upload one or more valid actor videos to create the first evaluation.</p></div>';
@@ -65,6 +67,16 @@ function renderCandidates(candidates) {
     list.append(button);
   });
   renderDetail(preparedCandidates[0]);
+}
+async function fetchSavedShortlist() {
+  const auditionId = document.querySelector('#audition-id').value.trim();
+  const auditionName = document.querySelector('#audition').value.trim();
+  if (!auditionId || !auditionName) throw new Error('Enter both the audition name and audition ID to load its shortlist.');
+  const query = new URLSearchParams({ audition_name: auditionName });
+  const response = await fetch(`/api/auditions/${encodeURIComponent(auditionId)}/rankings?${query}`);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || 'Saved shortlist could not be loaded.');
+  return data;
 }
 form.addEventListener('submit', async event => {
   event.preventDefault();
@@ -83,7 +95,10 @@ form.addEventListener('submit', async event => {
     const response = await fetch('/api/screen', { method: 'POST', body: payload });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || 'Screening could not be completed.');
-    showResults(data, 'screened');
+    // Reload from ClickHouse after saving so this includes every candidate ever
+    // screened for the same audition name and ID, not just this upload batch.
+    const shortlistData = await fetchSavedShortlist();
+    showResults(shortlistData, 'screened');
     apiMessage.textContent = `${data.created.evaluations} new evaluation(s) saved. ${data.skipped_duplicates.evaluations} duplicate(s) skipped.`;
   } catch (error) {
     apiMessage.textContent = error.message;
@@ -93,21 +108,19 @@ form.addEventListener('submit', async event => {
   }
 });
 function showResults(data, context) {
+  const shortlist = Array.isArray(data.shortlist) ? data.shortlist : data.candidates;
+  const totalCandidates = Number.isFinite(data.count) ? data.count : (Array.isArray(data.candidates) ? data.candidates.length : 0);
   results.classList.remove('hidden');
   document.querySelector('#results-subtitle').textContent = context === 'saved'
-    ? `${data.count} stored audition${data.count === 1 ? '' : 's'} loaded from ClickHouse.`
-    : `${data.count} audition${data.count === 1 ? '' : 's'} compared against your brief.`;
-  renderCandidates(data.candidates);
+    ? `${totalCandidates} stored candidate${totalCandidates === 1 ? '' : 's'} loaded from ClickHouse.`
+    : `${totalCandidates} candidate${totalCandidates === 1 ? '' : 's'} compared against your brief. Showing the top ${Math.min(totalCandidates, 5)}.`;
+  renderCandidates(shortlist);
   results.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 loadShortlist.addEventListener('click', async () => {
-  const auditionId = document.querySelector('#audition-id').value.trim();
-  if (!auditionId) { apiMessage.textContent = 'Enter an audition ID before loading its shortlist.'; return; }
   apiMessage.textContent = 'Loading saved shortlist…';
   try {
-    const response = await fetch(`/api/auditions/${encodeURIComponent(auditionId)}/rankings`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || 'Saved shortlist could not be loaded.');
+    const data = await fetchSavedShortlist();
     showResults(data, 'saved');
     apiMessage.textContent = '';
   } catch (error) {

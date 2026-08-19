@@ -2,6 +2,71 @@
 
 Audition Automater is an AI-assisted casting workflow built around Gemini, Google ADK, and ClickHouse. The included UI implements the front-end portion of the audition workflow: a director can add a casting brief, upload multiple self-tapes, start screening, then review a ranked shortlist with performance scores and evidence.
 
+## Business impact
+
+Based on Backstage reports of casting calls receiving thousands of submissions and an IMDb-reported case of 3,500 applications for four roles, Audition Automater can save an estimated **28 casting-team hours per 1,000 one-minute self-tapes** by automating initial scoring and ranking while preserving final human decision-making. This estimate assumes each manual review takes **1 minute to watch the self-tape plus 40 seconds** for notes, scoring, and comparison.
+
+This is the impact of a single audition. Applied across recurring casting calls, multiple roles, and many studios, the saved review time compounds into substantial operational capacity and meaningful commercial potential for casting teams.
+
+References:
+
+- [Backstage — Exactly How Casting Directors Find Actors](https://www.backstage.com/magazine/article/casting-process-after-actor-audition-68587/)
+- [IMDb — How to Get Cast in a Horror Film](https://www.imdb.com/news/ni60163966/)
+
+## Architecture
+
+```mermaid
+flowchart LR
+    director["Director / Casting Director"]
+    browser["Audition Automater UI<br/>casting brief, actor videos,<br/>optional reference video"]
+
+    subgraph gcp["Google Cloud"]
+        run["Cloud Run<br/>FastAPI + UI"]
+        api["Screening API<br/>validation, duplicate checks,<br/>orchestration"]
+        agent["Google ADK Root Agent"]
+        gemini["Gemini on Vertex AI<br/>multimodal video evaluation"]
+        gcs["Cloud Storage bucket<br/>audition-automater-videos"]
+        folders["auditions / audition-name--id<br/>actor-video.mp4<br/>reference / reference-video.mp4"]
+        vpc["Direct VPC egress + Cloud NAT<br/>static outbound IP"]
+    end
+
+    subgraph clickhouse["ClickHouse Cloud"]
+        mcp["Official mcp-clickhouse server"]
+        table["audition_scoring_data<br/>evaluations + scores + metadata"]
+        rankings["Ranked shortlist query"]
+    end
+
+    director --> browser
+    browser --> run
+    run --> api
+    api -->|"store videos"| gcs
+    gcs --> folders
+    api --> agent
+    agent -->|"actor video + optional<br/>performance reference"| gemini
+    gemini -->|"structured evaluation"| agent
+    agent --> api
+    api -->|"official MCP tool call"| mcp
+    mcp --> table
+    table --> rankings
+    rankings -->|"saved results"| api
+    api -->|"ranked candidates"| browser
+    run --> vpc
+    vpc -->|"allowlisted static IP"| mcp
+```
+
+For a standalone, presentation-ready version of this diagram, see [Architecture diagram](docs/architecture-diagram.md). It is designed to be rendered by GitHub and can be screenshotted for the Devpost submission.
+
+## How the stack is used
+
+| Technology | Role in Audition Automater |
+| --- | --- |
+| **Gemini on Vertex AI** | Receives each actor self-tape, the casting brief, and—when supplied—an optional director performance reference. It returns structured, explainable scores for emotional range, dialogue delivery, facial expression, body language, character fit, and overall fit. |
+| **Google ADK** | Provides the root casting agent and the tool boundary that combines Gemini video analysis with the ClickHouse MCP capability. |
+| **Cloud Storage (GCS)** | Stores video assets under a separate folder per audition. Actor self-tapes stay in the audition folder; the optional reference video is isolated in its `reference/` subfolder. Deterministic object paths prevent duplicate uploads. |
+| **Cloud Run + FastAPI** | Hosts the public UI and backend API. It validates filenames, uploads media, coordinates analysis, checks duplicates, saves results, and returns the shortlist. |
+| **ClickHouse Cloud + official ClickHouse MCP** | Stores completed evaluations in `audition_scoring_data` and retrieves the latest evaluation per actor for a full, persistent ranked shortlist—even when videos are uploaded in several batches. |
+| **VPC, Cloud NAT, and a static egress IP** | Gives Cloud Run a stable outbound IP address that can be allowlisted in ClickHouse Cloud without opening database access to the internet. |
+
 ## Run the connected application
 
 Set up Google Application Default Credentials and configure a GCS bucket:
@@ -26,6 +91,71 @@ Optionally upload a director/casting performance reference in the UI. It is stor
 
 The API saves each completed evaluation through the official `mcp-clickhouse` server into `audition_scoring_data`. Each screening response is then ranked by a fresh ClickHouse query, so uploading later batches for the same audition returns the full current shortlist.
 
-Uploads are idempotent: an actor video is stored at its original filename inside the audition folder, so a file with the same name is not uploaded twice. Before insertion, the API also checks ClickHouse for the same `audition_id`, `actor_id`, and GCS video URL; duplicate evaluations are not inserted.
+Uploads are idempotent: before GCS is contacted, the API checks ClickHouse for the deterministic video URI formed from the audition name, audition ID, and original filename. If that same video has already been evaluated, it is skipped—no GCS upload, Gemini analysis, or second ClickHouse row occurs. If an earlier request uploaded an object but failed before persistence, the existing GCS object is reused and only the missing evaluation is completed.
 
 Copy [.env.example](.env.example) to `.env` as a record of the required deployment configuration; export its values in your shell or deployment environment before starting the app.
+
+## Test the system
+
+### 1. Verify prerequisites
+
+Before testing locally, make sure your Google Cloud credentials can access Vertex AI and the GCS bucket, and that the ClickHouse settings are available in the environment. The project also needs the ClickHouse Cloud IP access rule to permit the environment from which the backend runs.
+
+```bash
+export GOOGLE_CLOUD_PROJECT=agentic-blockbuster
+export GCS_BUCKET=audition-automater-videos
+gcloud auth application-default login
+uv sync
+uv run uvicorn backend.main:app --reload
+```
+
+Open [http://localhost:8000](http://localhost:8000) and confirm the connection badge reports that the backend is online.
+
+### 2. Run an end-to-end audition
+
+1. Enter a studio name, audition name, audition ID, role, and director instructions.
+2. Select one or more MP4, MOV, or WebM actor videos named as `actorname_actor_id.mp4`, such as `aisha_patel_AP001.mp4`.
+3. Optionally add one director reference video. It is used as performance-direction context, not for identity matching.
+4. Select **Screen Auditions**.
+5. Confirm that the UI shows each candidate’s score, detailed evaluation, and a ranked shortlist.
+6. Refresh the page or load the same audition ID again. The shortlist should be returned from ClickHouse, not recomputed from the UI.
+
+### 3. Test persistence and duplicate protection
+
+1. Upload a first batch of actor videos for an audition ID and screen them.
+2. Upload a second batch using the same audition ID. The ranking should include candidates from both batches.
+3. Submit one of the same files again. The backend should detect the existing GCS object and ClickHouse evaluation, then skip the duplicate instead of uploading or inserting it again.
+4. Verify saved results directly through the API:
+
+```bash
+curl http://localhost:8000/api/auditions/YOUR_AUDITION_ID/rankings
+```
+
+The response should contain `"source": "clickhouse"` and the current candidate list.
+
+### Deployed smoke test
+
+The current Cloud Run deployment is available at [Audition Automater](https://audition-automater-81373865332.asia-northeast1.run.app). Its ClickHouse-backed rankings endpoint has been verified successfully. Replace the audition ID below with one that exists in your demo data:
+
+```bash
+curl 'https://audition-automater-81373865332.asia-northeast1.run.app/api/auditions/YOUR_AUDITION_ID/rankings'
+```
+
+## Deploy to Cloud Run
+
+The repository includes a [Dockerfile](Dockerfile) for Cloud Run. Before deploying, choose the target Google Cloud project, create a GCS bucket, and configure ClickHouse Cloud. Copy [cloud-run.env.example](deploy/cloud-run.env.example) to a private file and fill in its values. Store `CLICKHOUSE_PASSWORD` in Secret Manager rather than a file or command history.
+
+The Cloud Run service identity needs `roles/aiplatform.user` for Gemini/Vertex AI, `roles/storage.objectUser` on the audition bucket for object checks/uploads, and `roles/secretmanager.secretAccessor` for the ClickHouse password secret. Deploy with a dedicated service account and configure the remaining non-secret values as environment variables.
+
+```bash
+gcloud run deploy audition-automater \
+  --source . \
+  --project=YOUR_PROJECT_ID \
+  --region=asia-northeast1 \
+  --service-account=audition-automater-run@YOUR_PROJECT_ID.iam.gserviceaccount.com \
+  --set-env-vars=GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID,GOOGLE_CLOUD_LOCATION=global,GCS_BUCKET=YOUR_BUCKET,CLICKHOUSE_HOST=YOUR_CLICKHOUSE_HOST,CLICKHOUSE_PORT=8443,CLICKHOUSE_USER=YOUR_CLICKHOUSE_USER,CLICKHOUSE_SECURE=true \
+  --set-secrets=CLICKHOUSE_PASSWORD=clickhouse-password:latest \
+  --allow-unauthenticated
+```
+
+For production-size videos, use direct-to-GCS signed uploads or ensure an end-to-end HTTP/2 upload path: Cloud Run caps HTTP/1 request bodies at 32 MiB.

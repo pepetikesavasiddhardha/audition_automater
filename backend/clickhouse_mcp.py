@@ -8,6 +8,9 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters, stdio_client
 
 
+_schema_initialized = False
+
+
 def clickhouse_is_configured() -> bool:
     return all(os.getenv(name) for name in ("CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"))
 
@@ -18,8 +21,8 @@ async def clickhouse_session():
     if not clickhouse_is_configured():
         raise RuntimeError("ClickHouse is not configured. Set CLICKHOUSE_HOST, CLICKHOUSE_PORT, CLICKHOUSE_USER, and CLICKHOUSE_PASSWORD.")
     params = StdioServerParameters(
-        command="uv",
-        args=["run", "--with", "mcp-clickhouse", "--python", "3.13", "mcp-clickhouse"],
+        command="mcp-clickhouse",
+        args=[],
         env={
             **os.environ,
             "CLICKHOUSE_HOST": os.environ["CLICKHOUSE_HOST"],
@@ -28,6 +31,7 @@ async def clickhouse_session():
             "CLICKHOUSE_PASSWORD": os.environ["CLICKHOUSE_PASSWORD"],
             "CLICKHOUSE_SECURE": os.getenv("CLICKHOUSE_SECURE", "true"),
             "CLICKHOUSE_ALLOW_WRITE_ACCESS": "true",
+            "CLICKHOUSE_ALLOW_DROP": os.getenv("CLICKHOUSE_ALLOW_DROP", "false"),
         },
     )
     async with stdio_client(params) as (read_stream, write_stream):
@@ -59,14 +63,30 @@ async def execute_query(session: ClientSession, query: str) -> list[dict[str, An
             payload = json.loads(text)
         except json.JSONDecodeError:
             continue
-        if isinstance(payload, list):
-            rows.extend(row for row in payload if isinstance(row, dict))
-        elif isinstance(payload, dict):
-            for key in ("data", "rows", "result"):
-                if isinstance(payload.get(key), list):
-                    rows.extend(row for row in payload[key] if isinstance(row, dict))
-                    break
+        rows.extend(normalize_query_rows(payload))
     return rows
+
+
+def normalize_query_rows(payload: Any) -> list[dict[str, Any]]:
+    """Read named and positional row formats returned by ClickHouse MCP."""
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if not isinstance(payload, dict):
+        return []
+
+    columns = payload.get("columns")
+    raw_rows = payload.get("rows")
+    if isinstance(columns, list) and isinstance(raw_rows, list):
+        return [
+            dict(zip(columns, row))
+            for row in raw_rows
+            if isinstance(row, list) and len(row) == len(columns)
+        ]
+    for key in ("data", "rows", "result"):
+        values = payload.get(key)
+        if isinstance(values, list):
+            return [row for row in values if isinstance(row, dict)]
+    return []
 
 
 def quote(value: Any) -> str:
@@ -75,6 +95,15 @@ def quote(value: Any) -> str:
 
 
 async def ensure_schema(session: ClientSession) -> None:
+    global _schema_initialized
+    # Used only for a controlled, one-time recreation of disposable test data.
+    # This flag is never set in the normal application configuration.
+    recreate_test_table = os.getenv("CLICKHOUSE_RECREATE_TEST_TABLE", "").lower() == "true"
+    if _schema_initialized and not recreate_test_table:
+        return
+    if recreate_test_table:
+        await execute_query(session, "DROP TABLE IF EXISTS audition_scoring_data")
+
     await execute_query(session, """
         CREATE TABLE IF NOT EXISTS audition_scoring_data (
           actor_name String, actor_id String, audition_name String, audition_id String,
@@ -85,6 +114,13 @@ async def ensure_schema(session: ClientSession) -> None:
         ) ENGINE = MergeTree
         ORDER BY (audition_id, overall_score, actor_id)
     """)
+    # Existing hackathon tables may have been created before timestamps were
+    # introduced for cross-batch rankings. Keep that table compatible.
+    await execute_query(session, """
+        ALTER TABLE audition_scoring_data
+        ADD COLUMN IF NOT EXISTS created_at DateTime DEFAULT now()
+    """)
+    _schema_initialized = True
 
 
 async def evaluation_exists(session: ClientSession, audition_id: str, actor_id: str, video_url: str) -> bool:
@@ -114,24 +150,39 @@ async def save_evaluation(session: ClientSession, evaluation: dict[str, Any]) ->
     return True
 
 
-async def ranked_evaluations(session: ClientSession, audition_id: str) -> list[dict[str, Any]]:
+async def ranked_evaluations(
+    session: ClientSession, audition_id: str, audition_name: str | None = None
+) -> list[dict[str, Any]]:
+    """Return one latest result per actor, highest overall score first.
+
+    Audition ID is the stable, user-controlled identity. Earlier Gemini output
+    generated the stored display name, so using it as an exact database filter
+    can incorrectly hide already-saved candidates.
+    """
     # argMax gives one latest evaluation per actor when videos are uploaded in separate batches.
     return await execute_query(session, f"""
         SELECT
-          actor_name, actor_id,
-          argMax(audition_name, created_at) AS audition_name,
-          argMax(studio_name, created_at) AS studio_name,
-          argMax(role_name, created_at) AS role_name,
-          argMax(video_url, created_at) AS video_url,
-          argMax(overall_score, created_at) AS overall_score,
-          argMax(emotional_score, created_at) AS emotional_score,
-          argMax(dialogue_score, created_at) AS dialogue_score,
-          argMax(facial_expression_score, created_at) AS facial_expression_score,
-          argMax(body_language_score, created_at) AS body_language_score,
-          argMax(character_score, created_at) AS character_score,
-          argMax(evaluation, created_at) AS evaluation
-        FROM audition_scoring_data
-        WHERE audition_id = {quote(audition_id)}
-        GROUP BY actor_name, actor_id
-        ORDER BY overall_score DESC, actor_name ASC
+          actor_name, actor_id, latest_audition_name AS audition_name, studio_name, role_name, video_url,
+          latest_overall_score AS overall_score,
+          emotional_score, dialogue_score, facial_expression_score,
+          body_language_score, character_score, evaluation
+        FROM (
+          SELECT
+            actor_name, actor_id,
+            argMax(scoring.audition_name, scoring.created_at) AS latest_audition_name,
+            argMax(scoring.studio_name, scoring.created_at) AS studio_name,
+            argMax(scoring.role_name, scoring.created_at) AS role_name,
+            argMax(scoring.video_url, scoring.created_at) AS video_url,
+            argMax(scoring.overall_score, scoring.created_at) AS latest_overall_score,
+            argMax(scoring.emotional_score, scoring.created_at) AS emotional_score,
+            argMax(scoring.dialogue_score, scoring.created_at) AS dialogue_score,
+            argMax(scoring.facial_expression_score, scoring.created_at) AS facial_expression_score,
+            argMax(scoring.body_language_score, scoring.created_at) AS body_language_score,
+            argMax(scoring.character_score, scoring.created_at) AS character_score,
+            argMax(scoring.evaluation, scoring.created_at) AS evaluation
+          FROM audition_scoring_data AS scoring
+          WHERE scoring.audition_id = {quote(audition_id)}
+          GROUP BY actor_name, actor_id
+        )
+        ORDER BY latest_overall_score DESC, actor_name ASC
     """)
