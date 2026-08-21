@@ -8,7 +8,7 @@ flowchart TB
     subgraph cloud["Google Cloud: agentic-blockbuster"]
         cloudrun["Cloud Run\nFastAPI backend + static UI"]
         orchestration["Audition orchestration\nvalidate files • prevent duplicates\nupload • analyze • rank"]
-        adk["Google ADK root casting agent"]
+        adk["Google ADK root casting agent\nADK Runner + controlled tools"]
         vertex["Gemini on Vertex AI\nmultimodal audition analysis"]
         storage["GCS: audition-automater-videos"]
         actors["auditions / <audition-name>--<audition-id> /\n<actor-name>_<actor-id>.mp4"]
@@ -28,7 +28,7 @@ flowchart TB
     orchestration -->|"upload idempotently"| storage
     storage --> actors
     storage --> reference
-    orchestration --> adk
+    orchestration -->|"ADK Runner invocation"| adk
     adk -->|"actor video + optional reference\n director instructions"| vertex
     vertex -->|"JSON performance evaluation"| adk
     adk --> orchestration
@@ -45,8 +45,8 @@ flowchart TB
 
 1. A casting director creates an audition and uploads several self-tapes, plus an optional reference performance that clarifies the intended direction.
 2. The Cloud Run backend creates a structured GCS folder for the audition and skips files that already exist.
-3. The Google ADK root agent asks Gemini on Vertex AI to evaluate each self-tape against the brief and optional reference, returning consistent structured scores and written evidence.
-4. The backend uses the official ClickHouse MCP server at runtime to persist results and query the latest score for every actor in the audition.
+3. The Google ADK root agent is invoked through an ADK Runner for every self-tape. Its controlled tool asks Gemini on Vertex AI to evaluate the tape against the brief and optional reference, returning structured scores and written evidence.
+4. The same root-agent invocation uses the official ClickHouse MCP server at runtime to persist results and query the latest score for every actor in the audition.
 5. The UI returns a persistent ranked shortlist. Additional upload batches enrich the same shortlist without losing earlier evaluated candidates.
 
 ## Security and reliability highlights

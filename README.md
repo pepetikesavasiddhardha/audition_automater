@@ -23,7 +23,7 @@ flowchart LR
     subgraph gcp["Google Cloud"]
         run["Cloud Run<br/>FastAPI + UI"]
         api["Screening API<br/>validation, duplicate checks,<br/>orchestration"]
-        agent["Google ADK Root Agent"]
+        agent["Google ADK Root Agent<br/>ADK Runner + controlled tools"]
         gemini["Gemini on Vertex AI<br/>multimodal video evaluation"]
         gcs["Cloud Storage bucket<br/>audition-automater-videos"]
         folders["auditions / audition-name--id<br/>actor-video.mp4<br/>reference / reference-video.mp4"]
@@ -41,7 +41,7 @@ flowchart LR
     run --> api
     api -->|"store videos"| gcs
     gcs --> folders
-    api --> agent
+    api -->|"ADK Runner invocation"| agent
     agent -->|"actor video + optional<br/>performance reference"| gemini
     gemini -->|"structured evaluation"| agent
     agent --> api
@@ -61,7 +61,7 @@ For a standalone, presentation-ready version of this diagram, see [Architecture 
 | Technology | Role in Audition Automater |
 | --- | --- |
 | **Gemini on Vertex AI** | Receives each actor self-tape, the casting brief, and—when supplied—an optional director performance reference. It returns structured, explainable scores for emotional range, dialogue delivery, facial expression, body language, character fit, and overall fit. |
-| **Google ADK** | Provides the root casting agent and the tool boundary that combines Gemini video analysis with the ClickHouse MCP capability. |
+| **Google ADK** | The FastAPI service invokes the root casting agent through an ADK Runner. Its controlled tools perform Gemini video analysis, ClickHouse MCP persistence, and shortlist retrieval. |
 | **Cloud Storage (GCS)** | Stores video assets under a separate folder per audition. Actor self-tapes stay in the audition folder; the optional reference video is isolated in its `reference/` subfolder. Deterministic object paths prevent duplicate uploads. |
 | **Cloud Run + FastAPI** | Hosts the public UI and backend API. It validates filenames, uploads media, coordinates analysis, checks duplicates, saves results, and returns the shortlist. |
 | **ClickHouse Cloud + official ClickHouse MCP** | Stores completed evaluations in `audition_scoring_data` and retrieves the latest evaluation per actor for a full, persistent ranked shortlist—even when videos are uploaded in several batches. |

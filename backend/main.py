@@ -1,8 +1,10 @@
 """HTTP API that uploads auditions to GCS and requests Gemini evaluations."""
 
 import logging
+import json
 import os
 import re
+from uuid import uuid4
 from pathlib import Path
 from typing import Annotated
 
@@ -12,10 +14,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from google.api_core.exceptions import PreconditionFailed
 from google.cloud import storage
+from google.adk.runners import Runner
+from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.genai.types import Content, Part
 from starlette.concurrency import run_in_threadpool
 
-from backend.clickhouse_mcp import clickhouse_session, ensure_schema, evaluation_exists, ranked_evaluations, save_evaluation
-from my_agent.agent import analyze_audition_video, root_agent
+from my_agent.agent import root_agent
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 UI_DIRECTORY = PROJECT_ROOT / "ui"
@@ -23,6 +27,13 @@ FILENAME_PATTERN = re.compile(r"^(?P<actor_name>.+)_(?P<actor_id>[^_]+)\.(?P<ext
 MAX_UPLOAD_SIZE_BYTES = 2 * 1024 * 1024 * 1024
 SHORTLIST_LIMIT = 5
 logger = logging.getLogger(__name__)
+AGENT_APP_NAME = "audition_automater"
+agent_session_service = InMemorySessionService()
+agent_runner = Runner(
+    app_name=AGENT_APP_NAME,
+    agent=root_agent,
+    session_service=agent_session_service,
+)
 
 app = FastAPI(title="Audition Automater API", version="0.1.0")
 app.add_middleware(
@@ -143,6 +154,38 @@ def shortlist_response(evaluations: list[dict]) -> dict:
     }
 
 
+async def call_root_agent_tool(tool_name: str, arguments: dict) -> dict:
+    """Run one controlled ADK root-agent invocation and return its tool result."""
+    user_id = "screening-api"
+    session_id = str(uuid4())
+    await agent_session_service.create_session(
+        app_name=AGENT_APP_NAME,
+        user_id=user_id,
+        session_id=session_id,
+    )
+    prompt = (
+        f"Execute the {tool_name} tool now. Use it exactly once and do not call any other tool. "
+        f"Tool arguments: {json.dumps(arguments)}"
+    )
+    tool_result: dict | None = None
+    async for event in agent_runner.run_async(
+        user_id=user_id,
+        session_id=session_id,
+        new_message=Content(role="user", parts=[Part(text=prompt)]),
+    ):
+        for part in (getattr(event, "content", None) and event.content.parts) or []:
+            function_response = getattr(part, "function_response", None)
+            if (
+                function_response
+                and getattr(function_response, "name", None) == tool_name
+                and isinstance(getattr(function_response, "response", None), dict)
+            ):
+                tool_result = function_response.response
+    if tool_result is None:
+        raise RuntimeError(f"The ADK root agent did not execute {tool_name}.")
+    return tool_result
+
+
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok"}
@@ -150,14 +193,15 @@ def health() -> dict:
 
 @app.get("/api/auditions/{audition_id}/rankings")
 async def audition_rankings(audition_id: str, audition_name: str | None = None) -> dict:
-    """Fetch the database-backed shortlist for an exact audition name and ID."""
+    """Fetch the database-backed shortlist through the ADK root agent."""
     try:
-        async with clickhouse_session() as session:
-            await ensure_schema(session)
-            evaluations = [
-                database_row_to_evaluation(row)
-                for row in await ranked_evaluations(session, audition_id, audition_name)
-            ]
+        response = await call_root_agent_tool(
+            "fetch_audition_shortlist", {"audition_id": audition_id}
+        )
+        raw_evaluations = response.get("evaluations")
+        if not isinstance(raw_evaluations, list):
+            raise RuntimeError("The root agent returned an invalid shortlist response.")
+        evaluations = [database_row_to_evaluation(row) for row in raw_evaluations]
     except Exception as error:
         logger.exception("Unable to load ClickHouse rankings for audition %s", audition_id)
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -189,49 +233,59 @@ async def screen_auditions(
         validated_videos.append((video, actor_name, actor_id))
 
     # root_agent is the configured ADK capability boundary: it exposes both the
-    # Gemini video-analysis tool and official ClickHouse MCP toolset. The service
-    # orchestrates deterministic evaluation/persistence calls below for reliable APIs.
+    # Gemini video-analysis capability and official ClickHouse MCP toolset. The
+    # service uploads files, then delegates screening and persistence to it.
     if not root_agent:
         raise HTTPException(status_code=500, detail="Audition ADK agent is unavailable.")
 
     try:
-        async with clickhouse_session() as session:
-            await ensure_schema(session)
-            new_uploads = 0
-            skipped_uploads = 0
-            new_evaluations = 0
-            skipped_evaluations = 0
-            reference_video_uri = None
-            if reference_video and reference_video.filename:
-                reference_suffix = Path(reference_video.filename).suffix.lower()
-                if reference_suffix not in {".mp4", ".mov", ".webm"}:
-                    raise HTTPException(status_code=422, detail="Reference video must be MP4, MOV, or WebM.")
-                reference_object_name = f"{folder}/reference/{Path(reference_video.filename).name}"
-                reference_video_uri, _ = await run_in_threadpool(upload_to_gcs_if_missing, reference_video, reference_object_name)
+        new_uploads = 0
+        skipped_uploads = 0
+        new_evaluations = 0
+        skipped_evaluations = 0
+        reference_video_uri = None
+        if reference_video and reference_video.filename:
+            reference_suffix = Path(reference_video.filename).suffix.lower()
+            if reference_suffix not in {".mp4", ".mov", ".webm"}:
+                raise HTTPException(status_code=422, detail="Reference video must be MP4, MOV, or WebM.")
+            reference_object_name = f"{folder}/reference/{Path(reference_video.filename).name}"
+            reference_video_uri, _ = await run_in_threadpool(upload_to_gcs_if_missing, reference_video, reference_object_name)
 
-            for video, actor_name, actor_id in validated_videos:
-                object_name = f"{folder}/{Path(video.filename).name}"
-                video_uri, uploaded = await run_in_threadpool(upload_to_gcs_if_missing, video, object_name)
-                if uploaded:
-                    new_uploads += 1
-                else:
-                    skipped_uploads += 1
-                if await evaluation_exists(session, audition_id, actor_id, video_uri):
-                    skipped_evaluations += 1
-                    continue
-                evaluation = await run_in_threadpool(
-                    analyze_audition_video, actor_name, actor_id, audition_name, audition_id,
-                    studio_name, role_name, video_uri, casting_instructions, reference_video_uri,
-                )
-                if await save_evaluation(session, evaluation):
-                    new_evaluations += 1
-                else:
-                    skipped_evaluations += 1
+        for video, actor_name, actor_id in validated_videos:
+            object_name = f"{folder}/{Path(video.filename).name}"
+            video_uri, uploaded = await run_in_threadpool(upload_to_gcs_if_missing, video, object_name)
+            if uploaded:
+                new_uploads += 1
+            else:
+                skipped_uploads += 1
+            response = await call_root_agent_tool(
+                "analyze_and_store_audition",
+                {
+                    "actor_name": actor_name,
+                    "actor_id": actor_id,
+                    "audition_name": audition_name,
+                    "audition_id": audition_id,
+                    "studio_name": studio_name,
+                    "role_name": role_name,
+                    "video_uri": video_uri,
+                    "casting_instructions": casting_instructions,
+                    "reference_video_uri": reference_video_uri,
+                },
+            )
+            if response.get("status") == "saved":
+                new_evaluations += 1
+            elif response.get("status") == "duplicate":
+                skipped_evaluations += 1
+            else:
+                raise RuntimeError("The root agent returned an invalid screening response.")
 
-            stored_evaluations = [
-                database_row_to_evaluation(row)
-                for row in await ranked_evaluations(session, audition_id, audition_name)
-            ]
+        shortlist = await call_root_agent_tool(
+            "fetch_audition_shortlist", {"audition_id": audition_id}
+        )
+        raw_evaluations = shortlist.get("evaluations")
+        if not isinstance(raw_evaluations, list):
+            raise RuntimeError("The root agent returned an invalid shortlist response.")
+        stored_evaluations = [database_row_to_evaluation(row) for row in raw_evaluations]
     except Exception as error:
         logger.exception("Audition screening failed for audition %s", audition_id)
         raise HTTPException(status_code=503, detail=str(error)) from error

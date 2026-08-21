@@ -8,6 +8,14 @@ import json
 from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from mcp import StdioServerParameters
+from backend.clickhouse_mcp import (
+    clickhouse_session,
+    ensure_schema,
+    evaluation_exists,
+    ranked_evaluations,
+    save_evaluation,
+)
+import asyncio
 import os
 
 
@@ -153,6 +161,62 @@ Return ONLY valid JSON in this format:
 
     return json.loads(result)
 
+
+async def analyze_and_store_audition(
+    actor_name: str,
+    actor_id: str,
+    audition_name: str,
+    audition_id: str,
+    studio_name: str,
+    role_name: str,
+    video_uri: str,
+    casting_instructions: str,
+    reference_video_uri: str | None = None,
+) -> dict:
+    """Evaluate one uploaded self-tape with Gemini and persist it through ClickHouse MCP.
+
+    This is the controlled root-agent tool used by the screening API. It keeps
+    duplicate detection, Gemini analysis, and ClickHouse persistence within the
+    ADK agent invocation rather than in the FastAPI route.
+    """
+    async with clickhouse_session() as session:
+        await ensure_schema(session)
+        if await evaluation_exists(session, audition_id, actor_id, video_uri):
+            return {
+                "status": "duplicate",
+                "actor_id": actor_id,
+                "video_url": video_uri,
+            }
+
+    evaluation = await asyncio.to_thread(
+        analyze_audition_video,
+        actor_name,
+        actor_id,
+        audition_name,
+        audition_id,
+        studio_name,
+        role_name,
+        video_uri,
+        casting_instructions,
+        reference_video_uri,
+    )
+
+    async with clickhouse_session() as session:
+        await ensure_schema(session)
+        saved = await save_evaluation(session, evaluation)
+    return {
+        "status": "saved" if saved else "duplicate",
+        "evaluation": evaluation,
+    }
+
+
+async def fetch_audition_shortlist(audition_id: str) -> dict:
+    """Fetch the persistent, score-descending shortlist through ClickHouse MCP."""
+    async with clickhouse_session() as session:
+        await ensure_schema(session)
+        evaluations = await ranked_evaluations(session, audition_id)
+    return {"evaluations": evaluations}
+
 clickhouse_mcp = None
 if all(os.getenv(name) for name in ("CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")):
   clickhouse_mcp = MCPToolset(
@@ -176,5 +240,5 @@ root_agent = LlmAgent(
       'AI casting assistant that evaluates actor audition performances according to a director\'s instructions and produces structured performance scores and evidence.'
   ),
   sub_agents=[],
-  instruction='You are Audition Casting Agent, an AI assistant for film and video casting. Use the video-analysis tool to evaluate only the actor performance against the supplied role and director instructions. Score emotional authenticity, dialogue delivery, facial expression, body language, and character interpretation from 0 to 100. Do not evaluate protected characteristics or physical attractiveness. Base every observation on the video. Return a concise six-sentence evaluation: overall, emotional authenticity, dialogue delivery, facial expression, body language, and character interpretation. When ClickHouse MCP is available, use it to persist completed evaluations to audition_scoring_data and query an audition shortlist ranked by overall score.',tools=[tool for tool in [analyze_audition_video, clickhouse_mcp] if tool],
+  instruction='You are Audition Casting Agent, an AI assistant for film and video casting. For a request to screen an uploaded self-tape, you MUST call analyze_and_store_audition exactly once using the supplied metadata, video URI, director instructions, and optional reference URI. For a request to retrieve a shortlist, you MUST call fetch_audition_shortlist exactly once using the audition ID. Do not score protected characteristics or physical attractiveness. Do not perform database work in prose: use the provided tools. Return a short confirmation after the required tool call completes.',tools=[tool for tool in [analyze_and_store_audition, fetch_audition_shortlist, analyze_audition_video, clickhouse_mcp] if tool],
   )
