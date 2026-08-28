@@ -7,7 +7,7 @@ flowchart TB
 
     subgraph cloud["Google Cloud: agentic-blockbuster"]
         cloudrun["Cloud Run\nFastAPI backend + static UI"]
-        orchestration["Audition orchestration\nvalidate files • prevent duplicates\nupload • analyze • rank"]
+        orchestration["Audition orchestration\nvalidate files • upload media\ninvoke agent • return shortlist"]
         adk["Google ADK root casting agent\nADK Runner + controlled tools"]
         vertex["Gemini on Vertex AI\nmultimodal audition analysis"]
         storage["GCS: audition-automater-videos"]
@@ -31,11 +31,11 @@ flowchart TB
     orchestration -->|"ADK Runner invocation"| adk
     adk -->|"actor video + optional reference\n director instructions"| vertex
     vertex -->|"JSON performance evaluation"| adk
-    adk --> orchestration
-    orchestration -->|"runtime MCP calls"| officialmcp
+    adk -->|"evaluation + shortlist"| orchestration
+    adk -->|"runtime MCP calls"| officialmcp
     officialmcp --> scoring
     scoring --> shortlist
-    shortlist -->|"GET /api/auditions/{id}/rankings"| cloudrun
+    shortlist -->|"saved rankings"| adk
     cloudrun -->|"ranked results + evidence"| ui
     cloudrun --> network
     network -->|"secure outbound connection"| officialmcp

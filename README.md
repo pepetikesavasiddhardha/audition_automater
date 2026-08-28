@@ -13,6 +13,27 @@ References:
 - [Backstage — Exactly How Casting Directors Find Actors](https://www.backstage.com/magazine/article/casting-process-after-actor-audition-68587/)
 - [IMDb — How to Get Cast in a Horror Film](https://www.imdb.com/news/ni60163966/)
 
+## Pilot human-alignment evaluation
+
+We evaluated three five-candidate audition pilots against the ranking supplied by human reviewers. Candidate IDs are listed from first to fifth place. Because the reviewers supplied ordinal ranks rather than separate relevance scores, NDCG@5 uses a transparent derived relevance scale: human ranks 1–5 map to relevance grades 5–1, respectively, with standard exponential gain. The results are exploratory because the pilot contains only three auditions.
+
+> **Pilot limitation:** This evaluation contains only **3 audition samples** (15 candidate evaluations). It demonstrates initial human alignment, not statistically conclusive model performance; a larger and more diverse reviewer-labeled dataset is required before making general performance claims.
+
+| Audition ID | Agent ranking | Human ranking | NDCG@5 | Top-1 match | Top-3 set overlap | Pairwise accuracy | Kendall's tau-b | Mean absolute rank error |
+| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+| 1 | 3, 2, 4, 1, 5 | 3, 2, 4, 5, 1 | 0.998 | Yes | 3/3 | 90% (9/10) | 0.80 | 0.40 |
+| 2 | 1, 2, 3, 4, 5 | 1, 2, 3, 4, 5 | 1.000 | Yes | 3/3 | 100% (10/10) | 1.00 | 0.00 |
+| 3 | 4, 5, 2, 1, 3 | 4, 2, 5, 3, 1 | 0.975 | Yes | 3/3 | 80% (8/10) | 0.60 | 0.80 |
+| **Overall** | — | — | **0.991** | **3/3 (100%)** | **9/9 (100%)** | **90% (27/30)** | **0.80** | **0.40** |
+
+Interpretation:
+
+- **Top-1 Agreement:** The agent selected the same first-place candidate as human reviewers in all three auditions.
+- **Top-3 Set Overlap:** Every human-selected Top 3 candidate also appeared in the agent's Top 3, although Audition 3 reversed the second and third positions.
+- **Pairwise Accuracy:** Across the 30 candidate pairs in the pilot, the agent agreed with the human ordering for 27 pairs.
+- **Kendall's tau-b:** The average rank-order agreement was 0.80, where 1.00 is an identical ordering, 0 is no rank association, and -1.00 is a reversed ordering.
+- **Mean Absolute Rank Error:** The agent differed from the human rank by an average of 0.40 positions per candidate.
+
 ## Architecture
 
 ```mermaid
@@ -22,7 +43,7 @@ flowchart LR
 
     subgraph gcp["Google Cloud"]
         run["Cloud Run<br/>FastAPI + UI"]
-        api["Screening API<br/>validation, duplicate checks,<br/>orchestration"]
+        api["Screening API<br/>validation, GCS upload,<br/>ADK invocation"]
         agent["Google ADK Root Agent<br/>ADK Runner + controlled tools"]
         gemini["Gemini on Vertex AI<br/>multimodal video evaluation"]
         gcs["Cloud Storage bucket<br/>audition-automater-videos"]
@@ -44,11 +65,11 @@ flowchart LR
     api -->|"ADK Runner invocation"| agent
     agent -->|"actor video + optional<br/>performance reference"| gemini
     gemini -->|"structured evaluation"| agent
-    agent --> api
-    api -->|"official MCP tool call"| mcp
+    agent -->|"official MCP tool call"| mcp
     mcp --> table
     table --> rankings
-    rankings -->|"saved results"| api
+    rankings -->|"saved results"| agent
+    agent -->|"evaluation + shortlist"| api
     api -->|"ranked candidates"| browser
     run --> vpc
     vpc -->|"allowlisted static IP"| mcp
@@ -63,7 +84,7 @@ For a standalone, presentation-ready version of this diagram, see [Architecture 
 | **Gemini on Vertex AI** | Receives each actor self-tape, the casting brief, and—when supplied—an optional director performance reference. It returns structured, explainable scores for emotional range, dialogue delivery, facial expression, body language, character fit, and overall fit. |
 | **Google ADK** | The FastAPI service invokes the root casting agent through an ADK Runner. Its controlled tools perform Gemini video analysis, ClickHouse MCP persistence, and shortlist retrieval. |
 | **Cloud Storage (GCS)** | Stores video assets under a separate folder per audition. Actor self-tapes stay in the audition folder; the optional reference video is isolated in its `reference/` subfolder. Deterministic object paths prevent duplicate uploads. |
-| **Cloud Run + FastAPI** | Hosts the public UI and backend API. It validates filenames, uploads media, coordinates analysis, checks duplicates, saves results, and returns the shortlist. |
+| **Cloud Run + FastAPI** | Hosts the public UI and backend API. It validates filenames and uploads media to GCS, invokes the ADK Runner, and returns the agent-produced shortlist. |
 | **ClickHouse Cloud + official ClickHouse MCP** | Stores completed evaluations in `audition_scoring_data` and retrieves the latest evaluation per actor for a full, persistent ranked shortlist—even when videos are uploaded in several batches. |
 | **VPC, Cloud NAT, and a static egress IP** | Gives Cloud Run a stable outbound IP address that can be allowlisted in ClickHouse Cloud without opening database access to the internet. |
 
