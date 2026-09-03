@@ -3,7 +3,7 @@ from functools import cached_property
 from google.adk.agents import LlmAgent
 from google.adk.models import Gemini
 from google.genai import Client
-from google.genai.types import Part
+from google.genai.types import GenerateContentConfig, Part
 import json
 from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
@@ -46,7 +46,7 @@ def analyze_audition_video(
     role_name: str,
     video_uri: str,
     casting_instructions: str,
-    reference_video_uri: str | None = None,
+    reference_performance_summary: str | None = None,
 ) -> dict:
     """
     Analyze an actor's audition video using Gemini.
@@ -62,8 +62,11 @@ def analyze_audition_video(
     """
 
     reference_context = (
-        "\nA director-supplied reference performance is attached. Use it only to understand the intended scene tone, pacing, emotional arc, and performance choices. Judge the actor independently; do not reward imitation or compare personal traits.\n"
-        if reference_video_uri else ""
+        "\nDIRECTOR REFERENCE PERFORMANCE SUMMARY:\n"
+        f"{reference_performance_summary}\n"
+        "Use this only as direction for the intended scene tone, pacing, emotional arc, and performance choices. "
+        "Judge the actor independently; do not reward imitation or compare personal traits.\n"
+        if reference_performance_summary else ""
     )
 
     prompt = f"""
@@ -78,24 +81,13 @@ DIRECTOR'S INSTRUCTIONS:
 
 Evaluate ONLY the actor's performance.
 
-Evaluate the following criteria:
+Return integer scores from 0 to 100 for these criteria:
 
 1. Emotional authenticity
 2. Dialogue delivery
 3. Facial expression
 4. Body language
 5. Character interpretation
-
-For each criterion:
-- Give a score from 0 to 100.
-- Explain the reason for the score.
-- Provide specific evidence from the video.
-- Mention timestamps when possible.
-
-Also provide:
-- Overall score from 0 to 100
-- Strengths
-- Areas for improvement
 
 Do NOT judge:
 - Race
@@ -114,9 +106,8 @@ Studio name: {studio_name}
 Role name: {role_name}
 Video URL: {video_uri}
 
-Assign a numerical score from 0 to 100 for each criterion.
-The score must be an integer.
-evaluation should contain six concise sentences explaining the overall score and each of the five performance criteria. one sentence per criterion, in this order: overall performance, emotional authenticity, dialogue delivery, facial expression, body language, character interpretation. Each sentence should be based on evidence from the video and should not exceed 30 words.
+The overall score and every criterion score must be integers.
+The evaluation must be no more than 80 words. Use six short, evidence-based clauses in this order: overall performance, emotional authenticity, dialogue delivery, facial expression, body language, character interpretation. Do not include timestamps, strengths, areas for improvement, markdown, or any keys not shown below.
 
 Return ONLY valid JSON in this format:
 
@@ -141,8 +132,6 @@ Return ONLY valid JSON in this format:
 """
 
     video_parts = [Part.from_uri(file_uri=video_uri, mime_type="video/mp4")]
-    if reference_video_uri:
-        video_parts.append(Part.from_uri(file_uri=reference_video_uri, mime_type="video/mp4"))
 
     client = Client(vertexai=True, location="global")
     response = client.models.generate_content(
@@ -151,6 +140,7 @@ Return ONLY valid JSON in this format:
             *video_parts,
             prompt,
         ],
+        config=GenerateContentConfig(response_mime_type="application/json"),
     )
 
     result = (response.text or "").strip()
@@ -162,6 +152,42 @@ Return ONLY valid JSON in this format:
     return json.loads(result)
 
 
+def summarize_reference_performance(reference_video_uri: str) -> dict:
+    """Summarize a director reference tape once for reuse across candidates.
+
+    The summary describes only the intended performance direction. It is not an
+    evaluation of the reference performer and must not be used for identity or
+    appearance comparisons.
+    """
+    prompt = """
+You are assisting a casting director. Analyze this director-supplied reference
+performance and return a concise reusable performance-direction summary for
+evaluating self-tape auditions.
+
+Describe only:
+- scene tone and emotional arc;
+- pacing, energy, and dialogue-delivery style;
+- body-language and facial-expression choices;
+- character interpretation and any notable acting beats.
+
+Do not identify or evaluate the person in the video. Do not mention physical
+appearance, protected characteristics, or a score. Return plain text in at
+most 140 words.
+"""
+    client = Client(vertexai=True, location="global")
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=[
+            Part.from_uri(file_uri=reference_video_uri, mime_type="video/mp4"),
+            prompt,
+        ],
+    )
+    summary = (response.text or "").strip()
+    if not summary:
+        raise ValueError("Gemini did not return a reference performance summary.")
+    return {"reference_performance_summary": summary}
+
+
 async def analyze_and_store_audition(
     actor_name: str,
     actor_id: str,
@@ -171,7 +197,7 @@ async def analyze_and_store_audition(
     role_name: str,
     video_uri: str,
     casting_instructions: str,
-    reference_video_uri: str | None = None,
+    reference_performance_summary: str | None = None,
 ) -> dict:
     """Evaluate one uploaded self-tape with Gemini and persist it through ClickHouse MCP.
 
@@ -198,7 +224,7 @@ async def analyze_and_store_audition(
         role_name,
         video_uri,
         casting_instructions,
-        reference_video_uri,
+        reference_performance_summary,
     )
 
     async with clickhouse_session() as session:
@@ -240,5 +266,5 @@ root_agent = LlmAgent(
       'AI casting assistant that evaluates actor audition performances according to a director\'s instructions and produces structured performance scores and evidence.'
   ),
   sub_agents=[],
-  instruction='You are Audition Casting Agent, an AI assistant for film and video casting. For a request to screen an uploaded self-tape, you MUST call analyze_and_store_audition exactly once using the supplied metadata, video URI, director instructions, and optional reference URI. For a request to retrieve a shortlist, you MUST call fetch_audition_shortlist exactly once using the audition ID. Do not score protected characteristics or physical attractiveness. Do not perform database work in prose: use the provided tools. Return a short confirmation after the required tool call completes.',tools=[tool for tool in [analyze_and_store_audition, fetch_audition_shortlist, analyze_audition_video, clickhouse_mcp] if tool],
+  instruction='You are Audition Casting Agent, an AI assistant for film and video casting. For a request to summarize a director reference tape, you MUST call summarize_reference_performance exactly once. For a request to screen an uploaded self-tape, you MUST call analyze_and_store_audition exactly once using the supplied metadata, video URI, director instructions, and optional reference performance summary. For a request to retrieve a shortlist, you MUST call fetch_audition_shortlist exactly once using the audition ID. Do not score protected characteristics or physical attractiveness. Do not perform database work in prose: use the provided tools. Return a short confirmation after the required tool call completes.',tools=[tool for tool in [summarize_reference_performance, analyze_and_store_audition, fetch_audition_shortlist, analyze_audition_video, clickhouse_mcp] if tool],
   )

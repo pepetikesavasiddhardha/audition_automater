@@ -81,7 +81,7 @@ For a standalone, presentation-ready version of this diagram, see [Architecture 
 
 | Technology | Role in Audition Automater |
 | --- | --- |
-| **Gemini on Vertex AI** | Receives each actor self-tape, the casting brief, and—when supplied—an optional director performance reference. It returns structured, explainable scores for emotional range, dialogue delivery, facial expression, body language, character fit, and overall fit. |
+| **Gemini on Vertex AI** | Summarizes an optional director performance reference once per screening, then evaluates each actor self-tape against the casting brief and reusable direction summary. It returns structured, explainable scores for emotional range, dialogue delivery, facial expression, body language, character fit, and overall fit. |
 | **Google ADK** | The FastAPI service invokes the root casting agent through an ADK Runner. Its controlled tools perform Gemini video analysis, ClickHouse MCP persistence, and shortlist retrieval. |
 | **Cloud Storage (GCS)** | Stores video assets under a separate folder per audition. Actor self-tapes stay in the audition folder; the optional reference video is isolated in its `reference/` subfolder. Deterministic object paths prevent duplicate uploads. |
 | **Cloud Run + FastAPI** | Hosts the public UI and backend API. It validates filenames and uploads media to GCS, invokes the ADK Runner, and returns the agent-produced shortlist. |
@@ -90,15 +90,18 @@ For a standalone, presentation-ready version of this diagram, see [Architecture 
 
 ## Run the connected application
 
-Set up Google Application Default Credentials and configure a GCS bucket:
+Set up Google Application Default Credentials and configure the local environment. Create your ignored `.env` file once from the template, fill in the ClickHouse values, and load it whenever you open a new terminal:
 
 ```bash
-export GOOGLE_CLOUD_PROJECT=project-name
-export GCS_BUCKET=your-audition-uploads-bucket
+cp .env.example .env
+# Edit .env and add your ClickHouse credentials.
+source .env
 gcloud auth application-default login
 uv sync
 uv run uvicorn backend.main:app --reload
 ```
+
+`source .env` is required in each new terminal session before starting the backend; otherwise variables such as `GCS_BUCKET` are unavailable and uploads will fail. For this deployed project, set `GCS_BUCKET=audition-automater-videos` in `.env`.
 
 Then open [http://localhost:8000](http://localhost:8000). The API uploads each video to Google Cloud Storage, calls the Gemini video-analysis tool, and sends the ranked results back to the dashboard.
 
@@ -114,8 +117,6 @@ The API saves each completed evaluation through the official `mcp-clickhouse` se
 
 Uploads are idempotent: before GCS is contacted, the API checks ClickHouse for the deterministic video URI formed from the audition name, audition ID, and original filename. If that same video has already been evaluated, it is skipped—no GCS upload, Gemini analysis, or second ClickHouse row occurs. If an earlier request uploaded an object but failed before persistence, the existing GCS object is reused and only the missing evaluation is completed.
 
-Copy [.env.example](.env.example) to `.env` as a record of the required deployment configuration; export its values in your shell or deployment environment before starting the app.
-
 ## Test the system
 
 ### 1. Verify prerequisites
@@ -123,12 +124,13 @@ Copy [.env.example](.env.example) to `.env` as a record of the required deployme
 Before testing locally, make sure your Google Cloud credentials can access Vertex AI and the GCS bucket, and that the ClickHouse settings are available in the environment. The project also needs the ClickHouse Cloud IP access rule to permit the environment from which the backend runs.
 
 ```bash
-export GOOGLE_CLOUD_PROJECT=agentic-blockbuster
-export GCS_BUCKET=audition-automater-videos
+source .env
 gcloud auth application-default login
 uv sync
 uv run uvicorn backend.main:app --reload
 ```
+
+If starting from a fresh clone, first run `cp .env.example .env`, set `GCS_BUCKET=audition-automater-videos`, and fill in the required ClickHouse credentials. Do not commit `.env`.
 
 Open [http://localhost:8000](http://localhost:8000) and confirm the connection badge reports that the backend is online.
 

@@ -244,12 +244,20 @@ async def screen_auditions(
         new_evaluations = 0
         skipped_evaluations = 0
         reference_video_uri = None
+        reference_performance_summary = None
         if reference_video and reference_video.filename:
             reference_suffix = Path(reference_video.filename).suffix.lower()
             if reference_suffix not in {".mp4", ".mov", ".webm"}:
                 raise HTTPException(status_code=422, detail="Reference video must be MP4, MOV, or WebM.")
             reference_object_name = f"{folder}/reference/{Path(reference_video.filename).name}"
             reference_video_uri, _ = await run_in_threadpool(upload_to_gcs_if_missing, reference_video, reference_object_name)
+            reference_response = await call_root_agent_tool(
+                "summarize_reference_performance",
+                {"reference_video_uri": reference_video_uri},
+            )
+            reference_performance_summary = reference_response.get("reference_performance_summary")
+            if not isinstance(reference_performance_summary, str) or not reference_performance_summary.strip():
+                raise RuntimeError("The root agent returned an invalid reference performance summary.")
 
         for video, actor_name, actor_id in validated_videos:
             object_name = f"{folder}/{Path(video.filename).name}"
@@ -269,7 +277,7 @@ async def screen_auditions(
                     "role_name": role_name,
                     "video_uri": video_uri,
                     "casting_instructions": casting_instructions,
-                    "reference_video_uri": reference_video_uri,
+                    "reference_performance_summary": reference_performance_summary,
                 },
             )
             if response.get("status") == "saved":
