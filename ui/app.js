@@ -44,11 +44,11 @@ function prepareCandidates(candidates) {
     initials: initials(candidate.name),
     tone: tones[index % tones.length],
     summary: String(candidate.evaluation || 'No written evaluation was returned for this candidate.'),
-    evidence: String(candidate.evaluation || 'No written evaluation was returned for this candidate.').split(/(?<=[.!?])\s+/).slice(0, 2).map((text, evidenceIndex) => [evidenceIndex ? '01:00' : '00:20', text])
+    highlights: String(candidate.evaluation || 'No written evaluation was returned for this candidate.').split(/(?<=[.!?;])\s+/).filter(Boolean).slice(0, 2)
   }));
 }
 function renderDetail(candidate) {
-  detail.innerHTML = `<div class="detail-top"><div class="detail-name"><div class="candidate-avatar" style="background:${candidate.tone}">${escapeHtml(candidate.initials)}</div><div><h3>${escapeHtml(candidate.name)}</h3><p>Audition ${escapeHtml(document.querySelector('#audition-id').value || '—')} · ${escapeHtml(document.querySelector('#role').value || '—')}</p></div></div><span class="match-badge">${escapeHtml(candidate.label)}</span></div><div class="score-grid">${candidate.metrics.map(([name, score]) => `<div class="metric"><b>${escapeHtml(score)}</b><span>${escapeHtml(name)}</span></div>`).join('')}</div><div class="evaluation-block"><h4>Evaluation</h4><p>${escapeHtml(candidate.summary)}</p></div><div class="evidence-block"><h4>Moments that matter</h4>${candidate.evidence.map(([time, text]) => `<div class="evidence"><span class="time">${escapeHtml(time)}</span><p>${escapeHtml(text)}</p></div>`).join('')}</div>`;
+  detail.innerHTML = `<div class="detail-top"><div class="detail-name"><div class="candidate-avatar" style="background:${candidate.tone}">${escapeHtml(candidate.initials)}</div><div><h3>${escapeHtml(candidate.name)}</h3><p>Audition ${escapeHtml(document.querySelector('#audition-id').value || '—')} · ${escapeHtml(document.querySelector('#role').value || '—')}</p></div></div><span class="match-badge">${escapeHtml(candidate.label)}</span></div><div class="score-grid">${candidate.metrics.map(([name, score]) => `<div class="metric"><b>${escapeHtml(score)}</b><span>${escapeHtml(name)}</span></div>`).join('')}</div><div class="evaluation-block"><h4>Evaluation</h4><p>${escapeHtml(candidate.summary)}</p></div><div class="evidence-block"><h4>Evaluation highlights</h4>${candidate.highlights.map(text => `<div class="evidence"><p>${escapeHtml(text)}</p></div>`).join('')}</div>`;
 }
 function renderCandidates(candidates) {
   const preparedCandidates = prepareCandidates(Array.isArray(candidates) ? candidates.slice(0, 5) : []);

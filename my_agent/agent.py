@@ -207,7 +207,7 @@ async def analyze_and_store_audition(
     """
     async with clickhouse_session() as session:
         await ensure_schema(session)
-        if await evaluation_exists(session, audition_id, actor_id, video_uri):
+        if await evaluation_exists(session, audition_id, video_uri):
             return {
                 "status": "duplicate",
                 "actor_id": actor_id,

@@ -1,5 +1,6 @@
 """HTTP API that uploads auditions to GCS and requests Gemini evaluations."""
 
+import asyncio
 import logging
 import json
 import os
@@ -19,6 +20,7 @@ from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.genai.types import Content, Part
 from starlette.concurrency import run_in_threadpool
 
+from backend.clickhouse_mcp import cached_video_urls
 from my_agent.agent import root_agent
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +29,19 @@ FILENAME_PATTERN = re.compile(r"^(?P<actor_name>.+)_(?P<actor_id>[^_]+)\.(?P<ext
 MAX_UPLOAD_SIZE_BYTES = 2 * 1024 * 1024 * 1024
 SHORTLIST_LIMIT = 5
 logger = logging.getLogger(__name__)
+
+
+def configured_parallel_screenings() -> int:
+    """Return a safe per-request bound for concurrent actor evaluations."""
+    raw_value = os.getenv("MAX_CONCURRENT_SCREENINGS", "3")
+    try:
+        return min(max(int(raw_value), 1), 5)
+    except ValueError:
+        logger.warning("Invalid MAX_CONCURRENT_SCREENINGS=%r; using 3.", raw_value)
+        return 3
+
+
+MAX_CONCURRENT_SCREENINGS = configured_parallel_screenings()
 AGENT_APP_NAME = "audition_automater"
 agent_session_service = InMemorySessionService()
 agent_runner = Runner(
@@ -243,9 +258,33 @@ async def screen_auditions(
         skipped_uploads = 0
         new_evaluations = 0
         skipped_evaluations = 0
+
+        # Use the deterministic GCS URI as the cache key. One read-only MCP
+        # query identifies completed evaluations before GCS or Gemini is used.
+        unique_videos = []
+        seen_video_uris = set()
+        for video, actor_name, actor_id in validated_videos:
+            object_name = f"{folder}/{Path(video.filename).name}"
+            video_uri = gcs_uri_for_object(object_name)
+            if video_uri in seen_video_uris:
+                skipped_uploads += 1
+                skipped_evaluations += 1
+                continue
+            seen_video_uris.add(video_uri)
+            unique_videos.append((video, actor_name, actor_id, object_name, video_uri))
+
+        completed_video_uris = await cached_video_urls(audition_id, seen_video_uris)
+        pending_videos = []
+        for video, actor_name, actor_id, object_name, video_uri in unique_videos:
+            if video_uri in completed_video_uris:
+                skipped_uploads += 1
+                skipped_evaluations += 1
+                continue
+            pending_videos.append((video, actor_name, actor_id, object_name))
+
         reference_video_uri = None
         reference_performance_summary = None
-        if reference_video and reference_video.filename:
+        if pending_videos and reference_video and reference_video.filename:
             reference_suffix = Path(reference_video.filename).suffix.lower()
             if reference_suffix not in {".mp4", ".mov", ".webm"}:
                 raise HTTPException(status_code=422, detail="Reference video must be MP4, MOV, or WebM.")
@@ -259,33 +298,47 @@ async def screen_auditions(
             if not isinstance(reference_performance_summary, str) or not reference_performance_summary.strip():
                 raise RuntimeError("The root agent returned an invalid reference performance summary.")
 
-        for video, actor_name, actor_id in validated_videos:
-            object_name = f"{folder}/{Path(video.filename).name}"
-            video_uri, uploaded = await run_in_threadpool(upload_to_gcs_if_missing, video, object_name)
+        screening_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SCREENINGS)
+
+        async def screen_one_video(
+            video: UploadFile, actor_name: str, actor_id: str, object_name: str
+        ) -> tuple[bool, str]:
+            """Upload and screen one actor tape within the per-request limit."""
+            async with screening_semaphore:
+                video_uri, uploaded = await run_in_threadpool(
+                    upload_to_gcs_if_missing, video, object_name
+                )
+                response = await call_root_agent_tool(
+                    "analyze_and_store_audition",
+                    {
+                        "actor_name": actor_name,
+                        "actor_id": actor_id,
+                        "audition_name": audition_name,
+                        "audition_id": audition_id,
+                        "studio_name": studio_name,
+                        "role_name": role_name,
+                        "video_uri": video_uri,
+                        "casting_instructions": casting_instructions,
+                        "reference_performance_summary": reference_performance_summary,
+                    },
+                )
+                status = response.get("status")
+                if status not in {"saved", "duplicate"}:
+                    raise RuntimeError("The root agent returned an invalid screening response.")
+                return uploaded, status
+
+        outcomes = await asyncio.gather(
+            *(screen_one_video(*pending_video) for pending_video in pending_videos)
+        )
+        for uploaded, status in outcomes:
             if uploaded:
                 new_uploads += 1
             else:
                 skipped_uploads += 1
-            response = await call_root_agent_tool(
-                "analyze_and_store_audition",
-                {
-                    "actor_name": actor_name,
-                    "actor_id": actor_id,
-                    "audition_name": audition_name,
-                    "audition_id": audition_id,
-                    "studio_name": studio_name,
-                    "role_name": role_name,
-                    "video_uri": video_uri,
-                    "casting_instructions": casting_instructions,
-                    "reference_performance_summary": reference_performance_summary,
-                },
-            )
-            if response.get("status") == "saved":
+            if status == "saved":
                 new_evaluations += 1
-            elif response.get("status") == "duplicate":
-                skipped_evaluations += 1
             else:
-                raise RuntimeError("The root agent returned an invalid screening response.")
+                skipped_evaluations += 1
 
         shortlist = await call_root_agent_tool(
             "fetch_audition_shortlist", {"audition_id": audition_id}

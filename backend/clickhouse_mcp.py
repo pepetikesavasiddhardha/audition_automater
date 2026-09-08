@@ -123,22 +123,37 @@ async def ensure_schema(session: ClientSession) -> None:
     _schema_initialized = True
 
 
-async def evaluation_exists(session: ClientSession, audition_id: str, actor_id: str, video_url: str) -> bool:
-    """Return whether this exact audition video was already evaluated."""
+async def evaluation_exists(session: ClientSession, audition_id: str, video_url: str) -> bool:
+    """Return whether this deterministic audition video URI was evaluated."""
     rows = await execute_query(session, f"""
         SELECT 1 AS exists
         FROM audition_scoring_data
         WHERE audition_id = {quote(audition_id)}
-          AND actor_id = {quote(actor_id)}
           AND video_url = {quote(video_url)}
         LIMIT 1
     """)
     return bool(rows)
 
 
+async def cached_video_urls(audition_id: str, video_urls: set[str]) -> set[str]:
+    """Return completed deterministic video URIs with one read-only MCP query."""
+    if not video_urls:
+        return set()
+    values = ", ".join(quote(video_url) for video_url in video_urls)
+    async with clickhouse_session() as session:
+        await ensure_schema(session)
+        rows = await execute_query(session, f"""
+            SELECT video_url
+            FROM audition_scoring_data
+            WHERE audition_id = {quote(audition_id)}
+              AND video_url IN ({values})
+        """)
+    return {str(row["video_url"]) for row in rows}
+
+
 async def save_evaluation(session: ClientSession, evaluation: dict[str, Any]) -> bool:
     """Insert a new evaluation only when its audition video is not already stored."""
-    if await evaluation_exists(session, evaluation["audition_id"], evaluation["actor_id"], evaluation["video_url"]):
+    if await evaluation_exists(session, evaluation["audition_id"], evaluation["video_url"]):
         return False
     columns = [
         "actor_name", "actor_id", "audition_name", "audition_id", "studio_name", "role_name", "video_url",
